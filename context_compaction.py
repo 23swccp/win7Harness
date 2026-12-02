@@ -95,10 +95,17 @@ def build_prompt(update):
 
 # 无额外 tokenizer 依赖；按 UTF-8 字节粗估，中文比字符数 / 4 更保守。
 def estimate(value):
-    return (len(json.dumps(value, ensure_ascii=False).encode("utf-8")) + 2) // 3
+    # 图片 token 数取决于服务商和图片尺寸；使用可配置的估算值。
+    count = sum(len(m.get("images", [])) for m in value if isinstance(m, dict)) if isinstance(value, list) else 0
+    return (len(json.dumps(value, ensure_ascii=False).encode("utf-8")) + 2) // 3 + count * getattr(config, "IMAGE_TOKEN_ESTIMATE", 2000)
 
 
 def summarize(history, update, max_tokens):
+    history = [dict(m) for m in history]
+    for message in history:
+        images = message.pop("images", [])
+        if images:
+            message["content"] = (message.get("content") or "") + "\n" + "\n".join("[User attached image: %s]" % image["name"] for image in images)
     request = [
         {"role": "system", "content": build_prompt(update)},
         {"role": "user", "content": json.dumps(history, ensure_ascii=False)},

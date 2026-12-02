@@ -29,6 +29,11 @@ KEEP_TOKENS = 15000
 # 摘要请求的输出 token 上限。
 SUMMARY_TOKENS = 4096
 
+# 图片单文件与每次请求的原始字节上限；视觉 token 仅为粗略估计。
+MAX_IMAGE_BYTES = 5 * 1024 * 1024
+MAX_REQUEST_IMAGE_BYTES = 20 * 1024 * 1024
+IMAGE_TOKEN_ESTIMATE = 2000
+
 # Esc 用于叫停当前轮次。
 STOP_KEY = b"\x1b"
 

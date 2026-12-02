@@ -38,6 +38,11 @@ KEEP_TOKENS = 15000
 # 摘要请求的输出 token 上限。
 SUMMARY_TOKENS = 4096
 
+# 图片单文件与每次请求的原始字节上限；视觉 token 仅为粗略估计。
+MAX_IMAGE_BYTES = 5 * 1024 * 1024
+MAX_REQUEST_IMAGE_BYTES = 20 * 1024 * 1024
+IMAGE_TOKEN_ESTIMATE = 2000
+
 # Esc 用于叫停当前轮次。
 STOP_KEY = b"\x1b"
 
@@ -586,6 +591,7 @@ def show_result(name, result):
 """网络调用：流式输出、Esc 停止检查和连续失败熔断。"""
 
 import sys, json, time, copy, queue, threading, requests
+import os, base64, hashlib, tempfile
 
 # 网络状态由本模块维护，聊天模块通过 api.STOP 读取停止标志。
 FAILS = 0
@@ -593,6 +599,62 @@ OPEN = False
 UNTIL = 0.0
 STOP = False
 EXIT = False
+
+
+def store_image(path):
+    """将本地图片保存到工作区，历史中只记录引用。"""
+    path = os.path.abspath(os.path.expanduser(path.strip().strip('"')))
+    limit = getattr(config, "MAX_IMAGE_BYTES", 5 * 1024 * 1024)
+    with open(path, "rb") as f:
+        data = f.read(limit + 1)
+    if len(data) > limit:
+        raise ValueError("Image exceeds MAX_IMAGE_BYTES")
+    if data.startswith(b"\x89PNG\r\n\x1a\n"):
+        mime, ext = "image/png", ".png"
+    elif data.startswith(b"\xff\xd8\xff"):
+        mime, ext = "image/jpeg", ".jpg"
+    elif data.startswith((b"GIF87a", b"GIF89a")):
+        mime, ext = "image/gif", ".gif"
+    elif data[:4] == b"RIFF" and data[8:12] == b"WEBP":
+        mime, ext = "image/webp", ".webp"
+    else:
+        raise ValueError("Unsupported image format (use PNG, JPEG, GIF or WebP)")
+    digest = hashlib.sha256(data).hexdigest()
+    relative = os.path.join(".win7harness", "attachments", digest + ext)
+    target = os.path.join(config.ROOT, relative)
+    os.makedirs(os.path.dirname(target), exist_ok=True)
+    fd, temporary = tempfile.mkstemp(dir=os.path.dirname(target), prefix=".image-")
+    try:
+        with os.fdopen(fd, "wb") as f:
+            f.write(data)
+        os.replace(temporary, target)
+    finally:
+        if os.path.exists(temporary):
+            os.remove(temporary)
+    return {"path": relative, "name": os.path.basename(path), "mime": mime, "sha256": digest, "size": len(data)}
+
+
+def prepare_messages(msgs):
+    """只在请求副本中展开图片，避免在上下文文件中保存 Base64。"""
+    messages = copy.deepcopy(msgs)
+    total = 0
+    for message in messages:
+        images = message.pop("images", [])
+        if not images:
+            continue
+        parts = [{"type": "text", "text": message.get("content") or ""}]
+        for image in images:
+            with open(os.path.join(config.ROOT, image["path"]), "rb") as f:
+                data = f.read()
+            if hashlib.sha256(data).hexdigest() != image["sha256"]:
+                raise ValueError("Image attachment changed: " + image["name"])
+            total += len(data)
+            if total > getattr(config, "MAX_REQUEST_IMAGE_BYTES", 20 * 1024 * 1024):
+                raise ValueError("Images exceed MAX_REQUEST_IMAGE_BYTES; compact the context")
+            encoded = base64.b64encode(data).decode("ascii")
+            parts.append({"type": "image_url", "image_url": {"url": "data:" + image["mime"] + ";base64," + encoded}})
+        message["content"] = parts
+    return messages
 
 
 def check_control():
@@ -613,7 +675,7 @@ def network_lines(msgs, with_tools=True, max_tokens=None):
         raise RuntimeError("Circuit breaker open")
     packets = queue.Queue(maxsize=16)
     cancelled = threading.Event()
-    payload = {"model": MODEL, "messages": copy.deepcopy(msgs), "stream": True}
+    payload = {"model": MODEL, "messages": prepare_messages(msgs), "stream": True}
     if with_tools:
         payload["tools"] = TOOLS
     if max_tokens is not None:
@@ -845,10 +907,17 @@ def build_prompt(update):
 
 # 无额外 tokenizer 依赖；按 UTF-8 字节粗估，中文比字符数 / 4 更保守。
 def estimate(value):
-    return (len(json.dumps(value, ensure_ascii=False).encode("utf-8")) + 2) // 3
+    # 图片 token 数取决于服务商和图片尺寸；使用可配置的估算值。
+    count = sum(len(m.get("images", [])) for m in value if isinstance(m, dict)) if isinstance(value, list) else 0
+    return (len(json.dumps(value, ensure_ascii=False).encode("utf-8")) + 2) // 3 + count * getattr(config, "IMAGE_TOKEN_ESTIMATE", 2000)
 
 
 def summarize(history, update, max_tokens):
+    history = [dict(m) for m in history]
+    for message in history:
+        images = message.pop("images", [])
+        if images:
+            message["content"] = (message.get("content") or "") + "\n" + "\n".join("[User attached image: %s]" % image["name"] for image in images)
     request = [
         {"role": "system", "content": build_prompt(update)},
         {"role": "user", "content": json.dumps(history, ensure_ascii=False)},
@@ -1011,7 +1080,8 @@ def main():
     print("Workspace:", ROOT)
     if len(msgs) > 1:
         print("[Context loaded]", context_path)
-    print("Commands: /compact summarizes history; /quit stops the task; /exit exits. Esc also stops.")
+    print("Enter an image path to attach it to your next message. Commands: /compact, /quit, /exit. Esc also stops.")
+    pending_images = []
 
     while True:
         try:
@@ -1026,6 +1096,17 @@ def main():
         if u.lower() == "/quit":
             print("[No task is running]")
             continue
+        image_path = os.path.expanduser(u.strip('"'))
+        if os.path.isfile(image_path) and os.path.splitext(image_path)[1].lower() in (".png", ".jpg", ".jpeg", ".gif", ".webp"):
+            try:
+                image = api.store_image(image_path)
+                if sum(item["size"] for item in pending_images) + image["size"] > getattr(config, "MAX_REQUEST_IMAGE_BYTES", 20 * 1024 * 1024):
+                    raise ValueError("Pending images exceed MAX_REQUEST_IMAGE_BYTES")
+                pending_images.append(image)
+                print("[Image added]", image["name"])
+            except (OSError, ValueError) as e:
+                print("[Image error]", e)
+            continue
         if u.lower() == "/compact":
             api.STOP = False
             if not compactor.compact(msgs, force=True) and not api.STOP and not compactor.failed:
@@ -1039,10 +1120,14 @@ def main():
             print("Unknown command. Use /compact, /quit or /exit.")
             continue
 
-        msgs.append({"role": "user", "content": u})
+        message = {"role": "user", "content": u}
+        if pending_images:
+            message["images"] = pending_images[:]
+        msgs.append(message)
         # 记录本轮追加位置；中断时丢弃后续消息，不撤销文件修改。
         snap = len(msgs)
         save_context(context_path, msgs, compactor)
+        pending_images.clear()
         api.STOP = False
         compactor.failed = False
         action_no = 0

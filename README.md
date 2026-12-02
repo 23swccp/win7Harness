@@ -39,6 +39,19 @@ Agent只能修改工作区的文件.
 
 每轮最多调用工具 999 次，写操作不设单独次数上限。对话上下文保存在工作区的 `.win7harness-context.json`，重启后自动载入；文件可能包含敏感内容，删除它可开始新对话。可在配置中修改 `MAX_TOOL_CALLS` 和 `CONTEXT_FILE`。
 
+### 发送图片
+
+使用支持图片输入的模型和兼容 Chat Completions 图片格式的 API，将本地图片附到下一条消息：
+
+```text
+You> "C:\Users\student\Desktop\error.png"
+You> 这个报错怎么解决？
+```
+
+可多次输入图片路径添加 PNG、JPEG、GIF 或 WebP，然后输入问题一起发送。图片会复制到工作区的 `.win7harness/attachments`，上下文保存引用，后续请求会重新发送尚未压缩的图片。删除上下文和附件目录可清理会话数据；清理附件前请确认不再需要恢复图片。图片及聊天内容会发送给所配置的 API 服务商。
+
+默认单张图片不超过 5 MiB，每次请求的图片原始数据合计不超过 20 MiB；可在配置中调整 `MAX_IMAGE_BYTES`、`MAX_REQUEST_IMAGE_BYTES` 和粗略的 `IMAGE_TOKEN_ESTIMATE`。服务商可能有不同的图片、请求体和 token 限制。旧对话压缩时只保留图片标记及文字对话摘要，不会重新识别图片。
+
 ## 许可与致谢
 本项目采用 [MIT 许可证](LICENSE)。
 

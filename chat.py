@@ -68,7 +68,8 @@ def main():
     print("Workspace:", ROOT)
     if len(msgs) > 1:
         print("[Context loaded]", context_path)
-    print("Commands: /compact summarizes history; /quit stops the task; /exit exits. Esc also stops.")
+    print("Enter an image path to attach it to your next message. Commands: /compact, /quit, /exit. Esc also stops.")
+    pending_images = []
 
     while True:
         try:
@@ -83,6 +84,17 @@ def main():
         if u.lower() == "/quit":
             print("[No task is running]")
             continue
+        image_path = os.path.expanduser(u.strip('"'))
+        if os.path.isfile(image_path) and os.path.splitext(image_path)[1].lower() in (".png", ".jpg", ".jpeg", ".gif", ".webp"):
+            try:
+                image = api.store_image(image_path)
+                if sum(item["size"] for item in pending_images) + image["size"] > getattr(config, "MAX_REQUEST_IMAGE_BYTES", 20 * 1024 * 1024):
+                    raise ValueError("Pending images exceed MAX_REQUEST_IMAGE_BYTES")
+                pending_images.append(image)
+                print("[Image added]", image["name"])
+            except (OSError, ValueError) as e:
+                print("[Image error]", e)
+            continue
         if u.lower() == "/compact":
             api.STOP = False
             if not compactor.compact(msgs, force=True) and not api.STOP and not compactor.failed:
@@ -96,10 +108,14 @@ def main():
             print("Unknown command. Use /compact, /quit or /exit.")
             continue
 
-        msgs.append({"role": "user", "content": u})
+        message = {"role": "user", "content": u}
+        if pending_images:
+            message["images"] = pending_images[:]
+        msgs.append(message)
         # 记录本轮追加位置；中断时丢弃后续消息，不撤销文件修改。
         snap = len(msgs)
         save_context(context_path, msgs, compactor)
+        pending_images.clear()
         api.STOP = False
         compactor.failed = False
         action_no = 0
